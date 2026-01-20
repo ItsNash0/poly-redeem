@@ -1,4 +1,5 @@
 import { config } from "./config.js";
+import fs from "node:fs";
 import { getRedeemablePositions } from "./polymarketDataApi.js";
 import {
   createRelayerClient,
@@ -125,6 +126,12 @@ async function tick({ relayClient, recentRedeems, submitState }) {
     return;
   }
 
+  const submitCheck = canSubmitNow(submitState);
+  if (!submitCheck.ok) {
+    console.log(`[${nowIso()}] ${submitCheck.message}`);
+    return;
+  }
+
   const batch = [];
 
   for (const [conditionId, positionsForCondition] of grouped.entries()) {
@@ -165,6 +172,9 @@ async function tick({ relayClient, recentRedeems, submitState }) {
   const proxyGasLimit = Math.min(config.proxyGasLimitCap, desiredGas);
 
   try {
+    // Count the /submit call against our local throttle.
+    submitState.submitTimestamps.push(Date.now());
+
     const submission = await submitTransactions({
       relayClient,
       txns,
@@ -239,10 +249,80 @@ function deriveExpectedSafe({ signerAddress, safeFactory }) {
   });
 }
 
+function createLockOrThrow() {
+  if (!config.lock.enabled) return () => {};
+
+  try {
+    const fd = fs.openSync(config.lock.file, "wx");
+    fs.writeFileSync(fd, `${process.pid}\n${nowIso()}\n`);
+
+    const cleanup = () => {
+      try {
+        fs.unlinkSync(config.lock.file);
+      } catch {
+        // ignore
+      }
+    };
+
+    process.on("exit", cleanup);
+    process.on("SIGINT", () => process.exit(0));
+    process.on("SIGTERM", () => process.exit(0));
+
+    return cleanup;
+  } catch (err) {
+    throw new Error(
+      `Lockfile ${config.lock.file} already exists. Another bot may be running. ` +
+        `If not, delete the file or set BOT_LOCK_ENABLED=false.`
+    );
+  }
+}
+
+function canSubmitNow(submitState) {
+  const now = Date.now();
+
+  // Drop timestamps older than 60s
+  submitState.submitTimestamps = submitState.submitTimestamps.filter(
+    (t) => now - t < 60_000
+  );
+
+  const oldest = submitState.submitTimestamps[0];
+  if (
+    submitState.submitTimestamps.length >= config.relayerSubmitThrottle.maxPerMinute &&
+    typeof oldest === "number"
+  ) {
+    const blockedUntilMs = oldest + 60_000;
+    const remainingSeconds = Math.max(0, Math.ceil((blockedUntilMs - now) / 1000));
+    return {
+      ok: false,
+      blockedUntilMs,
+      message: `local throttle; retry in ${remainingSeconds}s (at ${new Date(blockedUntilMs).toISOString()})`,
+    };
+  }
+
+  const last = submitState.submitTimestamps[submitState.submitTimestamps.length - 1];
+  if (
+    typeof last === "number" &&
+    config.relayerSubmitThrottle.minIntervalMs > 0 &&
+    now - last < config.relayerSubmitThrottle.minIntervalMs
+  ) {
+    const blockedUntilMs = last + config.relayerSubmitThrottle.minIntervalMs;
+    const remainingSeconds = Math.max(0, Math.ceil((blockedUntilMs - now) / 1000));
+    return {
+      ok: false,
+      blockedUntilMs,
+      message: `local throttle; retry in ${remainingSeconds}s (at ${new Date(blockedUntilMs).toISOString()})`,
+    };
+  }
+
+  return { ok: true };
+}
+
 async function main() {
   const once = process.argv.includes("--once");
 
   const signerAddress = privateKeyToAccount(config.privateKey).address;
+
+  createLockOrThrow();
 
   const relayClient = createRelayerClient({
     privateKey: config.privateKey,
@@ -297,7 +377,7 @@ async function main() {
   await ensureWalletDeployed(relayClient, config.relayerTxType);
 
   const recentRedeems = new Map();
-  const submitState = { blockedUntilMs: 0 };
+  const submitState = { blockedUntilMs: 0, submitTimestamps: [] };
   let running = false;
 
   const runOnce = async () => {

@@ -27,6 +27,17 @@ export const config = {
     maxPolls: Number(optionalEnv("TX_STATUS_MAX_POLLS", "36")),
   },
 
+  relayerSubmitThrottle: {
+    maxPerMinute: Number(optionalEnv("RELAYER_SUBMIT_MAX_PER_MINUTE", "20")),
+    minIntervalMs: Number(optionalEnv("RELAYER_SUBMIT_MIN_INTERVAL_MS", "3000")),
+  },
+
+  lock: {
+    // Prevent accidentally running multiple instances that spam /submit.
+    enabled: optionalEnv("BOT_LOCK_ENABLED", "true").toLowerCase() !== "false",
+    file: optionalEnv("BOT_LOCK_FILE", ".redeem-bot.lock"),
+  },
+
   positions: {
     sizeThreshold: Number(optionalEnv("POSITIONS_SIZE_THRESHOLD", "1")),
     limit: Number(optionalEnv("POSITIONS_LIMIT", "100")),
@@ -77,6 +88,24 @@ if (
 
 if (!Number.isFinite(config.proxyGasLimitCap) || config.proxyGasLimitCap <= 0) {
   throw new Error(`Invalid PROXY_GAS_LIMIT_CAP: ${process.env.PROXY_GAS_LIMIT_CAP}`);
+}
+
+if (
+  !Number.isFinite(config.relayerSubmitThrottle.maxPerMinute) ||
+  config.relayerSubmitThrottle.maxPerMinute <= 0
+) {
+  throw new Error(
+    `Invalid RELAYER_SUBMIT_MAX_PER_MINUTE: ${process.env.RELAYER_SUBMIT_MAX_PER_MINUTE}`
+  );
+}
+
+if (
+  !Number.isFinite(config.relayerSubmitThrottle.minIntervalMs) ||
+  config.relayerSubmitThrottle.minIntervalMs < 0
+) {
+  throw new Error(
+    `Invalid RELAYER_SUBMIT_MIN_INTERVAL_MS: ${process.env.RELAYER_SUBMIT_MIN_INTERVAL_MS}`
+  );
 }
 
 if (!Number.isFinite(config.positions.sizeThreshold) || config.positions.sizeThreshold < 0) {
